@@ -28,6 +28,9 @@ dependencies = [
     "rich>=13.7",
     "tomli>=2.0; python_version<'3.11'",
     "tomli-w>=1.0",
+    "pycryptodome>=3.20",
+    "PySocks>=1.7.1",
+    "requests[socks]>=2.31",
 ]
 
 [project.optional-dependencies]
