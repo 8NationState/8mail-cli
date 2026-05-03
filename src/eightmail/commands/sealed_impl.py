@@ -24,6 +24,8 @@ from ..config import Config
 from ..rpc import OctraRPC, RPCError
 from ..sealed import envelope, identity, merkle, nullifier, registry_client, rotation
 from ..sealed import tor as tor_mod
+from ..tx_signer import OctraTxSigner
+from ..wallet import Wallet
 from ._exit import (
     AntiCompelError,
     CryptoError,
@@ -270,14 +272,26 @@ def do_send(
         # alias hash on the payload with what the caller gave us.
         payload.recipient_alias_hash_hex = alias_hash_hex
 
-        # ── submit sealed tx ──────────────────────────────────────────
+        # ── submit sealed tx (state-changing call, signed locally) ─────
+        # Load the wallet keypair for tx signing.
+        keys_dir = _home() / "keys"
+        wallet_files = sorted(keys_dir.glob("oct*.json"))
+        if not wallet_files:
+            raise NetworkError(f"no wallet key found in {keys_dir}")
+        wallet = Wallet.load(wallet_files[0])
+        signer = OctraTxSigner(wallet, rpc)
+
         try:
-            txid = rpc.contract_call(
-                cfg.sealed.address,
-                "send_sealed",
-                payload.to_call_params(),
+            txid = signer.call(
+                contract_addr=cfg.sealed.address,
+                method="send_sealed",
+                args=list(payload.to_call_params()),
+                ou=str(cfg.sealed.fee_per_send_ou + 10_000),
+                amount=str(cfg.sealed.fee_per_send_ou),
             )
         except RPCError as exc:
+            raise NetworkError(f"send_sealed submission failed: {exc}") from exc
+        except Exception as exc:
             raise NetworkError(f"send_sealed submission failed: {exc}") from exc
 
         # Persist nullifier only on successful submit.
