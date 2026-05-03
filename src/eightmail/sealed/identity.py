@@ -94,14 +94,14 @@ class Identity:
     alias_salt: bytes                    # 32 bytes — per-identity registry/alias salt
 
     @property
-    def leaf(self) -> bytes:
-        return _merkle.leaf_for(self.verify_key_bytes, self.alias_salt)
+    def leaf_hex(self) -> str:
+        return _merkle.leaf_for_bytes(self.verify_key_bytes, self.alias_salt)
 
     @property
-    def alias_hash(self) -> bytes:
-        """Shareable pseudonym: what other testers send messages to."""
-        from .envelope import recipient_alias_hash
-        return recipient_alias_hash(self.verify_key_bytes, self.alias_salt)
+    def alias_hash_hex(self) -> str:
+        """Shareable pseudonym (64-char hex): what other testers send messages to."""
+        from .envelope import recipient_alias_hash_hex
+        return recipient_alias_hash_hex(self.verify_key_bytes, self.alias_salt)
 
 
 def generate_identity() -> Identity:
@@ -220,10 +220,12 @@ def revoke_consent(home: Path) -> bool:
         home / "keyring" / "alias_salt",
         home / "keyring" / "identity.pub",
         home / "nullifiers.db",
-        home / "merkle_mirror" / "leaves.bin",
-        home / "merkle_mirror" / "depth.txt",
-        home / "merkle_mirror" / "root.bin",
-        home / "rotation_state.json",
+        home / "mirror" / "leaves.txt",
+        home / "mirror" / "leaves.bin",
+        home / "mirror" / "depth.txt",
+        home / "mirror" / "root.hex",
+        home / "mirror" / "root.bin",
+        home / "state.json",
     ]
     for t in targets:
         if t.exists():

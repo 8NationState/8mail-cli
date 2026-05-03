@@ -70,7 +70,7 @@ def init(force: bool) -> None:
     save_identity(identity, cfg_path.parent)
 
     console.print(f"[green]✓[/green] wallet [bold]{wallet.address}[/bold]")
-    console.print(f"  alias hash: {identity.alias_hash().hex()}")
+    console.print(f"  alias hash: {identity.alias_hash_hex}")
     console.print(f"  config:     {cfg_path}")
     console.print(f"  keyring:    {cfg_path.parent / 'keyring'}")
     console.print("\n[yellow]next[/yellow]")

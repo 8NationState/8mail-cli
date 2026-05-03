@@ -1,10 +1,21 @@
 """Sealed envelope builder: encrypt to recipient, pad to size class, assemble params.
 
-The on-chain contract expects `send_sealed` with these typed args:
-    leaf: bytes(32), path_flat: bytes(D*32), path_dirs: int, path_len: int,
-    nullifier: bytes(32), recipient_alias_hash: bytes(32),
-    ciphertext: string (base64 of padded sealed box),
-    msg_hash: bytes(32), size_class: int (256 | 1024 | 4096)
+The on-chain contract expects `send_sealed` with these typed args (spec §5.2,
+enforced at contract lines 160-180):
+
+    leaf:                 string (64 hex chars)
+    path_flat:            string (path_len * 64 hex chars)
+    path_dirs:            int
+    path_len:             int
+    nullifier:            string (64 hex chars)
+    recipient_alias_hash: string (64 hex chars)
+    ciphertext:           string (base64 of padded sealed box)
+    msg_hash:             string (64 hex chars)
+    size_class:           int  (256 | 1024 | 4096)
+
+All 32-byte identifiers are 64-char lowercase hex strings end-to-end. The
+contract's merkle fold hashes the hex text (see merkle.py for the invariant
+and the matching reference implementation).
 
 Content-layer encryption: libsodium sealed_box (XSalsa20-Poly1305) to the
 recipient's Ed25519-converted-to-X25519 public key. The sender is anonymous
@@ -22,8 +33,7 @@ import base64
 import os
 from dataclasses import dataclass
 
-from Crypto.Hash import keccak
-from nacl.public import PublicKey, SealedBox
+from nacl.public import SealedBox
 from nacl.signing import VerifyKey
 
 from . import merkle as _merkle
@@ -34,12 +44,6 @@ SIZE_CLASSES = (256, 1024, 4096)
 SEALED_BOX_OVERHEAD = 48
 # plaintext framing: 4-byte big-endian length prefix, then plaintext, then random pad
 LEN_PREFIX = 4
-
-
-def keccak256(data: bytes) -> bytes:
-    h = keccak.new(digest_bits=256)
-    h.update(data)
-    return h.digest()
 
 
 def pick_size_class(plaintext_len: int) -> int:
@@ -82,25 +86,27 @@ def unpad_plaintext(padded: bytes) -> bytes:
     return padded[LEN_PREFIX:LEN_PREFIX + length]
 
 
-def recipient_alias_hash(recipient_verify_key: bytes, alias_salt: bytes) -> bytes:
-    """keccak256(recipient_pubkey || alias_salt). Mirrors leaf derivation shape."""
+def recipient_alias_hash_hex(recipient_verify_key: bytes, alias_salt: bytes) -> str:
+    """keccak256((recipient_pubkey_hex || alias_salt_hex).encode()), as 64-char hex.
+
+    Mirrors the leaf derivation rule (hex-text domain).
+    """
     if len(recipient_verify_key) != 32:
         raise ValueError("recipient_verify_key must be 32 bytes")
     if len(alias_salt) != 32:
         raise ValueError("alias_salt must be 32 bytes")
-    return keccak256(recipient_verify_key + alias_salt)
+    return _merkle.keccak256_hex(
+        (recipient_verify_key.hex() + alias_salt.hex()).encode("ascii")
+    )
 
 
 def encrypt_to_recipient(plaintext: bytes, recipient_verify_key: bytes, size_class: int) -> bytes:
     """Pad plaintext, seal to recipient's X25519 pubkey, return raw ciphertext bytes."""
-    # Convert Ed25519 verify key → X25519 public key for sealed_box.
     vk = VerifyKey(recipient_verify_key)
     x25519_pub = vk.to_curve25519_public_key()
     padded = pad_plaintext(plaintext, size_class)
     box = SealedBox(x25519_pub)
     ct = box.encrypt(padded)
-    # sealed_box output: ephemeral_pk (32) || poly1305_tag+ciphertext
-    # Length should be exactly size_class.
     if len(ct) != size_class:
         raise AssertionError(
             f"sealed_box output {len(ct)} != size_class {size_class}"
@@ -120,38 +126,38 @@ def decrypt_with_identity(ciphertext: bytes, identity_signing_key_bytes: bytes) 
 
 @dataclass
 class SealedSendPayload:
-    """Fully prepared call args for `mail_sealed.send_sealed`."""
-    leaf: bytes
-    path_flat: bytes
+    """Fully prepared call args for `mail_sealed.send_sealed`. All hashes are hex."""
+    leaf_hex: str
+    path_flat_hex: str
     path_dirs: int
     path_len: int
-    nullifier: bytes
-    recipient_alias_hash: bytes
+    nullifier_hex: str
+    recipient_alias_hash_hex: str
     ciphertext_b64: str
-    msg_hash: bytes
+    msg_hash_hex: str
     size_class: int
 
     def to_call_params(self) -> list:
         """Args in ABI order, ready for JSON-RPC contract_call submission."""
         return [
-            self.leaf.hex(),
-            self.path_flat.hex(),
+            self.leaf_hex,
+            self.path_flat_hex,
             self.path_dirs,
             self.path_len,
-            self.nullifier.hex(),
-            self.recipient_alias_hash.hex(),
+            self.nullifier_hex,
+            self.recipient_alias_hash_hex,
             self.ciphertext_b64,
-            self.msg_hash.hex(),
+            self.msg_hash_hex,
             self.size_class,
         ]
 
 
 def build_send_payload(
     *,
-    sender_leaf: bytes,
-    sender_merkle_siblings: list[bytes],
+    sender_leaf_hex: str,
+    sender_merkle_siblings_hex: list[str],
     sender_merkle_dir_bits: int,
-    nullifier: bytes,
+    nullifier_hex: str,
     recipient_verify_key: bytes,
     alias_salt: bytes,
     plaintext: bytes,
@@ -159,26 +165,26 @@ def build_send_payload(
 ) -> SealedSendPayload:
     """Assemble all parameters for a send_sealed call.
 
-    `sender_leaf`: 32 bytes, keccak256(sender_pubkey || sender_salt).
-    `sender_merkle_siblings`: list of 32-byte sibling hashes, bottom-to-top.
+    `sender_leaf_hex`: 64 hex chars, keccak256((sender_pubkey_hex || sender_salt_hex).encode()).
+    `sender_merkle_siblings_hex`: list of 64-char hex sibling hashes, bottom-to-top.
     `sender_merkle_dir_bits`: direction bitfield matching contract convention.
-    `nullifier`: 32 bytes (from nullifier.derive_nullifier).
+    `nullifier_hex`: 64 hex chars (from nullifier.derive_nullifier_hex).
     """
     if size_class is None:
         size_class = pick_size_class(len(plaintext))
     ct = encrypt_to_recipient(plaintext, recipient_verify_key, size_class)
     ct_b64 = base64.b64encode(ct).decode("ascii")
-    alias_hash = recipient_alias_hash(recipient_verify_key, alias_salt)
-    msg_hash = keccak256(plaintext)
+    alias_hash_hex = recipient_alias_hash_hex(recipient_verify_key, alias_salt)
+    msg_hash_hex = _merkle.keccak256_hex(plaintext)
     return SealedSendPayload(
-        leaf=sender_leaf,
-        path_flat=_merkle.path_flat(sender_merkle_siblings),
+        leaf_hex=sender_leaf_hex,
+        path_flat_hex=_merkle.path_flat_hex(sender_merkle_siblings_hex),
         path_dirs=sender_merkle_dir_bits,
-        path_len=len(sender_merkle_siblings),
-        nullifier=nullifier,
-        recipient_alias_hash=alias_hash,
+        path_len=len(sender_merkle_siblings_hex),
+        nullifier_hex=nullifier_hex,
+        recipient_alias_hash_hex=alias_hash_hex,
         ciphertext_b64=ct_b64,
-        msg_hash=msg_hash,
+        msg_hash_hex=msg_hash_hex,
         size_class=size_class,
     )
 

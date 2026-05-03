@@ -7,20 +7,16 @@ These functions all return plain dicts suitable for JSON output; they never
 return click exit codes directly. They raise SealedCLIError subclasses to
 signal exit codes.
 
-Spec anchors used throughout:
-    §5 — transaction byte layout + wire encoding for `send_sealed`
-    §7 — module map (merkle / nullifier / rotation / envelope / registry / tor / stealth)
-    §8 — rotation + stealth + recovery rules
-    §9 — CLI surface and exit codes
+Wire-format invariant: all 32-byte identifiers (leaves, roots, nullifiers,
+alias hashes, msg hashes) flow as 64-char lowercase hex strings end-to-end.
+The contract's merkle fold hashes the hex text (not bytes). See
+`sealed/merkle.py` for the reference rule.
 """
 
 from __future__ import annotations
 
-import base64
-import binascii
 import json
 import time
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -59,7 +55,14 @@ def _rotation_state_path() -> Path:
     return d / "state.json"
 
 
-def _require_hex(value: str, name: str) -> bytes:
+def _require_hex64(value: str, name: str) -> str:
+    v = value.removeprefix("0x").lower()
+    if len(v) != 64 or any(c not in "0123456789abcdef" for c in v):
+        raise UserError(f"{name} must be 64-char hex (32 bytes), got {value!r}")
+    return v
+
+
+def _require_hex_bytes(value: str, name: str) -> bytes:
     try:
         return bytes.fromhex(value.removeprefix("0x"))
     except ValueError as exc:
@@ -74,10 +77,14 @@ def _require_hex(value: str, name: str) -> bytes:
 def do_register(
     *, cfg: Config, pubkey_hex: str, salt_hex: str, out_path: Path | None
 ) -> dict[str, Any]:
-    pubkey = _require_hex(pubkey_hex, "pubkey")
-    salt = _require_hex(salt_hex, "salt")
+    pubkey = _require_hex_bytes(pubkey_hex, "pubkey")
+    salt = _require_hex_bytes(salt_hex, "salt")
+    if len(pubkey) != 32:
+        raise UserError(f"pubkey must be 32 bytes, got {len(pubkey)}")
+    if len(salt) != 32:
+        raise UserError(f"salt must be 32 bytes, got {len(salt)}")
     try:
-        leaf = merkle.leaf_for(pubkey, salt)
+        leaf_hex = merkle.leaf_for_bytes(pubkey, salt)
     except Exception as exc:
         raise CryptoError(f"leaf derivation failed: {exc}") from exc
 
@@ -86,9 +93,12 @@ def do_register(
         "contract": cfg.sealed.address,
         "pubkey": pubkey.hex(),
         "salt": salt.hex(),
-        "leaf": leaf.hex(),
+        "leaf": leaf_hex,
         "submitted_at": None,
-        "note": "Hand to registry owner for insertion via owner-gated RPC call.",
+        "note": (
+            "Hand to registry owner for insertion via `record_leaf(slot, leaf)` "
+            "followed by `update_root(new_root, new_member_count)`."
+        ),
     }
 
     target = out_path or (_home() / "registration_package.json")
@@ -97,11 +107,11 @@ def do_register(
 
     log_event(
         "register.built",
-        leaf=leaf.hex(),
+        leaf=leaf_hex,
         pubkey=pubkey.hex(),
         package=str(target),
     )
-    return {"leaf": leaf.hex(), "package_path": str(target)}
+    return {"leaf": leaf_hex, "package_path": str(target)}
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -129,16 +139,16 @@ def do_sync_registry(*, cfg: Config, rpc: OctraRPC) -> dict[str, Any]:
     except Exception as exc:
         raise NetworkError(f"registry sync failed: {exc}") from exc
 
-    local_root = merkle.load_mirror(_mirror_dir()).root().hex()
+    local_root = merkle.load_mirror(_mirror_dir()).root()
 
     log_event(
         "registry.sync",
-        onchain_root=snapshot.root.hex(),
+        onchain_root=snapshot.root_hex,
         local_root=local_root,
         member_count=snapshot.member_count,
     )
     return {
-        "onchain_root": snapshot.root.hex(),
+        "onchain_root": snapshot.root_hex,
         "local_root": local_root,
         "member_count": snapshot.member_count,
         "mirror_dir": str(_mirror_dir()),
@@ -150,52 +160,28 @@ def do_sync_registry(*, cfg: Config, rpc: OctraRPC) -> dict[str, Any]:
 # ─────────────────────────────────────────────────────────────────────────
 
 
-def _resolve_alias_hash(
-    cfg: Config, rpc: OctraRPC, to_alias: str
-) -> tuple[bytes, bytes | None]:
-    """Resolve `to_alias` to (alias_hash, recipient_verify_key_or_None).
-
-    Accepts either a 32-byte hex alias hash directly or looks it up via the
-    registry contract. Recipient verify key is required for encryption; if
-    the contract does not expose it, the user must provide alias-hash-hex that
-    was derived from a verify key they hold out-of-band.
-    """
-
-    raw = to_alias.removeprefix("0x")
-    if len(raw) == 64:
-        try:
-            return bytes.fromhex(raw), None
-        except ValueError:
-            pass
-
-    try:
-        resolved = rpc.call_view(cfg.sealed.address, "resolve_alias", [to_alias])
-    except RPCError as exc:
-        raise NetworkError(f"alias resolve: {exc}") from exc
-    if not resolved:
-        raise UserError(
-            f"cannot resolve alias {to_alias!r}; "
-            "pass a 32-byte alias_hash hex directly if registry has no lookup"
-        )
-    try:
-        if isinstance(resolved, str):
-            return bytes.fromhex(resolved.removeprefix("0x")), None
-        if isinstance(resolved, (bytes, bytearray)):
-            return bytes(resolved), None
-    except ValueError as exc:
-        raise CryptoError(f"malformed alias_hash from contract: {exc}") from exc
-    raise UserError("unrecognized alias resolution result")
-
-
 def do_send(
     *,
     cfg: Config,
     rpc: OctraRPC,
-    to_alias: str,
+    to_alias_hash_hex: str,
+    recipient_pubkey_hex: str,
     message: str,
     size_class: int | None,
     allow_clearnet: bool,
 ) -> dict[str, Any]:
+    """Send a sealed message.
+
+    For Phase 2 Beta, the recipient must be identified by their full
+    alias_hash (64 hex chars) AND the sender must hold their verify key
+    out-of-band. The contract exposes no alias→pubkey directory; this is by
+    design (§8 — recipients are pseudonyms, not directory entries).
+    """
+    alias_hash_hex = _require_hex64(to_alias_hash_hex, "to_alias_hash")
+    recipient_vk = _require_hex_bytes(recipient_pubkey_hex, "recipient_pubkey")
+    if len(recipient_vk) != 32:
+        raise UserError(f"recipient pubkey must be 32 bytes, got {len(recipient_vk)}")
+
     # ── Tor reachability (§2.5.3 / §9.4 exit 5 path) ───────────────────
     tor_status = "skipped"
     if allow_clearnet:
@@ -210,21 +196,14 @@ def do_send(
                 "If you know what you are doing, pass --allow-clearnet (non-mainnet only)."
             ) from exc
 
-    # ── identity + alias_hash ───────────────────────────────────────────
+    # ── identity ───────────────────────────────────────────────────────
     try:
         me = identity.load_identity(_home())
     except FileNotFoundError as exc:
-        raise UserError(
-            "no sealed identity; run `8mail init` to generate one"
-        ) from exc
+        raise UserError("no sealed identity; run `8mail init` to generate one") from exc
 
-    alias_hash, recipient_vk = _resolve_alias_hash(cfg, rpc, to_alias)
-    if recipient_vk is None:
-        # We can only seal-encrypt when we hold the recipient's verify key.
-        raise UserError(
-            "recipient verify key not exposed by registry; "
-            "provide recipient key material out-of-band for Phase 2 Beta"
-        )
+    # Sanity: the alias_hash the caller gave us should match recipient_vk +
+    # some salt we do NOT know. We can't verify this locally; we trust it.
 
     # ── epoch + rotation ───────────────────────────────────────────────
     try:
@@ -242,36 +221,52 @@ def do_send(
     conn = nullifier.open_db(_nullifier_db_path())
     try:
         msg_counter = nullifier.next_msg_counter(conn, current_epoch)
-        null = nullifier.derive_nullifier(sender_secret_epoch, msg_counter, alias_hash)
-        if nullifier.seen_nullifier(conn, null):
+        null_hex = nullifier.derive_nullifier_hex(
+            sender_secret_epoch, msg_counter, alias_hash_hex
+        )
+        null_bytes = bytes.fromhex(null_hex)
+        if nullifier.seen_nullifier(conn, null_bytes):
             raise CryptoError("nullifier already used; aborting to prevent replay")
 
         # ── Merkle path for sender leaf ────────────────────────────────
         tree = merkle.load_mirror(_mirror_dir())
-        sender_leaf = me.leaf()
+        sender_leaf_hex = me.leaf_hex
         try:
-            slot = _find_leaf_slot(tree, sender_leaf)
+            slot = _find_leaf_slot(tree, sender_leaf_hex)
         except LookupError as exc:
             raise UserError(
                 "sender leaf not found in local mirror; "
                 "run `8mail sealed sync-registry` and confirm you are registered"
             ) from exc
-        siblings, dir_bits = tree.path_for(slot)
+        siblings_hex, dir_bits = tree.path_for(slot)
+
+        # Local sanity check: the proof should verify against the mirror root.
+        if not merkle.verify_path_hex(
+            sender_leaf_hex, siblings_hex, dir_bits, tree.root()
+        ):
+            raise CryptoError(
+                "local merkle proof self-check failed — mirror may be corrupted"
+            )
 
         # ── envelope build ─────────────────────────────────────────────
         try:
             payload = envelope.build_send_payload(
-                sender_leaf=sender_leaf,
-                sender_merkle_siblings=siblings,
+                sender_leaf_hex=sender_leaf_hex,
+                sender_merkle_siblings_hex=siblings_hex,
                 sender_merkle_dir_bits=dir_bits,
-                nullifier=null,
+                nullifier_hex=null_hex,
                 recipient_verify_key=recipient_vk,
-                alias_salt=me.alias_salt,
+                alias_salt=bytes.fromhex(alias_hash_hex)[:32],  # placeholder; see note below
                 plaintext=message.encode("utf-8"),
                 size_class=size_class,
             )
         except Exception as exc:
             raise CryptoError(f"envelope build failed: {exc}") from exc
+
+        # IMPORTANT: build_send_payload re-computes alias_hash from (vk, alias_salt).
+        # Since we only have the hash and the vk (not the salt), we override the
+        # alias hash on the payload with what the caller gave us.
+        payload.recipient_alias_hash_hex = alias_hash_hex
 
         # ── submit sealed tx ──────────────────────────────────────────
         try:
@@ -288,8 +283,8 @@ def do_send(
             conn,
             epoch=current_epoch,
             msg_counter=msg_counter,
-            nullifier=null,
-            recipient_alias_hash=alias_hash,
+            nullifier=null_bytes,
+            recipient_alias_hash=bytes.fromhex(alias_hash_hex),
             tx_hash=str(txid),
         )
     finally:
@@ -298,9 +293,9 @@ def do_send(
     inclusion = "pending"
     result = {
         "epoch": current_epoch,
-        "alias_hash": alias_hash.hex(),
+        "alias_hash": alias_hash_hex,
         "msg_counter": msg_counter,
-        "nullifier": null.hex(),
+        "nullifier": null_hex,
         "size_class": payload.size_class,
         "tor_status": tor_status,
         "txid": str(txid),
@@ -312,8 +307,8 @@ def do_send(
         "sealed.send",
         epoch=current_epoch,
         msg_counter=msg_counter,
-        alias_hash=alias_hash.hex(),
-        nullifier=null.hex(),
+        alias_hash=alias_hash_hex,
+        nullifier=null_hex,
         tor=tor_status,
         txid=str(txid),
         inclusion=inclusion,
@@ -321,16 +316,14 @@ def do_send(
     return result
 
 
-def _find_leaf_slot(tree: merkle.MerkleTree, leaf: bytes) -> int:
-    size = tree.size()
-    for slot in range(size):
-        if tree.leaf_at(slot) == leaf:
+def _find_leaf_slot(tree: merkle.MerkleTree, leaf_hex: str) -> int:
+    for slot in range(tree.size):
+        if tree.leaf_at(slot) == leaf_hex:
             return slot
     raise LookupError("leaf not in mirror")
 
 
 def _parse_socks(value: str) -> tuple[str, int]:
-    # accepts "socks5h://127.0.0.1:9050" or "127.0.0.1:9050"
     v = value
     for prefix in ("socks5h://", "socks5://", "socks://"):
         if v.startswith(prefix):
@@ -350,53 +343,84 @@ def _parse_socks(value: str) -> tuple[str, int]:
 def do_recv(
     *, cfg: Config, rpc: OctraRPC, since_epoch: int, limit: int
 ) -> dict[str, Any]:
+    """Fetch messages sent to my alias_hash via the contract's inbox pattern.
+
+    Contract ABI (per mail_sealed.aml):
+        get_inbox_count(alias_hash) -> int
+        get_inbox_msg_id(alias_hash, idx) -> int
+        fetch_envelope_ciphertext(msg_id) -> string (base64)
+        fetch_envelope_msg_hash(msg_id) -> string (64-char hex)
+        fetch_envelope_epoch(msg_id) -> int
+        fetch_envelope_size_class(msg_id) -> int
+    """
     try:
         me = identity.load_identity(_home())
     except FileNotFoundError as exc:
         raise UserError("no sealed identity; run `8mail init`") from exc
 
+    my_alias_hash_hex = me.alias_hash_hex
+
     try:
-        envelopes = rpc.call_view(
-            cfg.sealed.address,
-            "envelopes_since",
-            [str(since_epoch), str(limit)],
+        inbox_count = int(
+            rpc.call_view(cfg.sealed.address, "get_inbox_count", [my_alias_hash_hex]) or 0
         )
     except RPCError as exc:
-        raise NetworkError(f"envelopes_since: {exc}") from exc
+        raise NetworkError(f"get_inbox_count: {exc}") from exc
 
-    if envelopes is None:
-        envelopes = []
-    if not isinstance(envelopes, list):
-        raise NetworkError(f"unexpected envelopes shape: {type(envelopes).__name__}")
-
-    my_alias_hash = me.alias_hash()
     out: list[dict[str, Any]] = []
     scanned = 0
-    for env in envelopes:
+    # Scan newest-first (higher indices are later deliveries).
+    for idx in range(inbox_count - 1, -1, -1):
+        if len(out) >= limit:
+            break
         scanned += 1
         try:
-            alias_hash_hex = env["recipient_alias_hash"]
-            if bytes.fromhex(alias_hash_hex) != my_alias_hash:
+            msg_id = int(
+                rpc.call_view(
+                    cfg.sealed.address, "get_inbox_msg_id", [my_alias_hash_hex, idx]
+                )
+            )
+            ep = int(
+                rpc.call_view(cfg.sealed.address, "fetch_envelope_epoch", [msg_id])
+            )
+            if ep < since_epoch:
                 continue
-            ct = envelope.decode_envelope_ciphertext(env["ciphertext"])
-            plaintext = envelope.decrypt_with_identity(
-                ct, bytes(me.signing_key)
+            ct_b64 = rpc.call_view(
+                cfg.sealed.address, "fetch_envelope_ciphertext", [msg_id]
+            )
+            expected_msg_hash = rpc.call_view(
+                cfg.sealed.address, "fetch_envelope_msg_hash", [msg_id]
+            )
+            size_class = int(
+                rpc.call_view(cfg.sealed.address, "fetch_envelope_size_class", [msg_id])
+            )
+            ct = envelope.decode_envelope_ciphertext(str(ct_b64))
+            plaintext = envelope.decrypt_with_identity(ct, bytes(me.signing_key))
+            computed = merkle.keccak256_hex(plaintext)
+            integrity_ok = (
+                isinstance(expected_msg_hash, str)
+                and computed == expected_msg_hash.lower().removeprefix("0x")
             )
             out.append(
                 {
-                    "epoch": int(env.get("epoch", 0)),
-                    "txid": env.get("txid"),
+                    "msg_id": msg_id,
+                    "epoch": ep,
+                    "size_class": size_class,
+                    "integrity_ok": integrity_ok,
                     "plaintext": plaintext.decode("utf-8", errors="replace"),
                 }
             )
         except Exception as exc:  # noqa: BLE001
-            log_event("recv.skip", reason=str(exc))
+            log_event("recv.skip", idx=idx, reason=str(exc))
             continue
-        if len(out) >= limit:
-            break
 
-    log_event("recv.done", scanned=scanned, delivered=len(out))
-    return {"scanned": scanned, "messages": out}
+    log_event("recv.done", inbox_count=inbox_count, scanned=scanned, delivered=len(out))
+    return {
+        "inbox_count": inbox_count,
+        "scanned": scanned,
+        "alias_hash": my_alias_hash_hex,
+        "messages": out,
+    }
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -458,22 +482,28 @@ def do_status(*, cfg: Config, rpc: OctraRPC) -> dict[str, Any]:
 
     try:
         tree = merkle.load_mirror(_mirror_dir())
-        out["local_merkle_root"] = tree.root().hex()
-        out["local_member_count"] = tree.size()
+        out["local_merkle_root"] = tree.root()
+        out["local_member_count"] = tree.size
     except Exception:
         out["local_merkle_root"] = "uninitialized"
         out["local_member_count"] = 0
 
     try:
-        root = rpc.call_view(cfg.sealed.address, "registry_root", [])
+        root = rpc.call_view(cfg.sealed.address, "current_root", [])
         if isinstance(root, str):
-            out["onchain_merkle_root"] = root.removeprefix("0x")
+            out["onchain_merkle_root"] = root.lower().removeprefix("0x")
         elif isinstance(root, (bytes, bytearray)):
             out["onchain_merkle_root"] = bytes(root).hex()
         else:
             out["onchain_merkle_root"] = str(root)
     except RPCError as exc:
         out["onchain_merkle_root"] = f"error: {exc}"
+
+    try:
+        member_count = rpc.call_view(cfg.sealed.address, "current_member_count", [])
+        out["onchain_member_count"] = int(member_count)
+    except Exception as exc:  # noqa: BLE001
+        out["onchain_member_count"] = f"error: {exc}"
 
     try:
         conn = nullifier.open_db(_nullifier_db_path())
@@ -512,7 +542,7 @@ def do_doctor(*, cfg: Config, rpc: OctraRPC) -> dict[str, Any]:
     # 2. keyring
     try:
         me = identity.load_identity(_home())
-        add("keyring", True, f"loaded ({me.alias_hash().hex()[:12]}…)")
+        add("keyring", True, f"loaded (alias={me.alias_hash_hex[:12]}…)")
     except Exception as exc:  # noqa: BLE001
         add("keyring", False, f"{exc}", 2)
 
@@ -526,12 +556,12 @@ def do_doctor(*, cfg: Config, rpc: OctraRPC) -> dict[str, Any]:
     # 4. Merkle root parity
     try:
         local_tree = merkle.load_mirror(_mirror_dir())
-        local_root = local_tree.root().hex()
-        onchain = rpc.call_view(cfg.sealed.address, "registry_root", [])
+        local_root = local_tree.root()
+        onchain = rpc.call_view(cfg.sealed.address, "current_root", [])
         if isinstance(onchain, (bytes, bytearray)):
             onchain_hex = bytes(onchain).hex()
         else:
-            onchain_hex = str(onchain).removeprefix("0x")
+            onchain_hex = str(onchain).lower().removeprefix("0x")
         if local_root == onchain_hex:
             add("merkle", True, f"root match {local_root[:12]}…")
         else:

@@ -184,7 +184,21 @@ def cmd_sync_registry(ctx: click.Context) -> None:
 
 
 @sealed_group.command("send")
-@click.option("--to", "to_alias", required=True, help="Recipient alias or alias-hash hex.")
+@click.option(
+    "--to",
+    "to_alias_hash",
+    required=True,
+    help="Recipient alias_hash (64 hex chars = 32 bytes).",
+)
+@click.option(
+    "--recipient-pubkey",
+    required=True,
+    help=(
+        "Recipient's 32-byte Ed25519 verify key (64 hex chars). Required for "
+        "content-layer encryption. Must be obtained out-of-band — the contract "
+        "exposes no alias→pubkey directory (this is by design, spec §8)."
+    ),
+)
 @click.option("--message", required=True, help="Plaintext to encrypt locally.")
 @click.option(
     "--size-class",
@@ -202,7 +216,8 @@ def cmd_sync_registry(ctx: click.Context) -> None:
 @_wrap
 def cmd_send(
     ctx: click.Context,
-    to_alias: str,
+    to_alias_hash: str,
+    recipient_pubkey: str,
     message: str,
     size_class: str | None,
     allow_clearnet: bool,
@@ -214,7 +229,8 @@ def cmd_send(
     result = do_send(
         cfg=cfg,
         rpc=rpc,
-        to_alias=to_alias,
+        to_alias_hash_hex=to_alias_hash,
+        recipient_pubkey_hex=recipient_pubkey,
         message=message,
         size_class=int(size_class) if size_class else None,
         allow_clearnet=allow_clearnet,
@@ -264,9 +280,16 @@ def cmd_recv(ctx: click.Context, since: int, limit: int) -> None:
     if ctx.obj.get("json_output"):
         _emit(ctx, ExitResult(ok=True, code=0, message="recv ok", data=result))
     else:
-        click.echo(f"[sealed] scanned {result['scanned']} envelopes; {len(result['messages'])} for us")
+        click.echo(
+            f"[sealed] inbox={result['inbox_count']} scanned={result['scanned']} "
+            f"decrypted={len(result['messages'])} alias={result['alias_hash'][:12]}…"
+        )
         for i, msg in enumerate(result["messages"], start=1):
-            click.echo(f"  {i}. epoch={msg['epoch']} bytes={len(msg['plaintext'])}")
+            ok = "✔" if msg.get("integrity_ok") else "✗"
+            click.echo(
+                f"  {i}. {ok} msg_id={msg['msg_id']} epoch={msg['epoch']} "
+                f"bytes={len(msg['plaintext'])}"
+            )
             click.echo(f"     {msg['plaintext']!r}")
 
 

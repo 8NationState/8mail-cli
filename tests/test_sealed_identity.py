@@ -1,6 +1,6 @@
-"""Identity + consent flow."""
-import os
+"""Identity + consent flow (hex-native)."""
 import pytest
+
 from eightmail.sealed import identity
 
 
@@ -9,25 +9,29 @@ def test_identity_generate_and_persist(tmp_path):
     assert len(ident.verify_key_bytes) == 32
     assert len(ident.master_secret) == 32
     assert len(ident.alias_salt) == 32
-    assert len(ident.leaf) == 32
-    assert len(ident.alias_hash) == 32
+    assert len(ident.leaf_hex) == 64
+    assert len(ident.alias_hash_hex) == 64
 
     identity.save_identity(ident, tmp_path)
     reloaded = identity.load_identity(tmp_path)
     assert reloaded.verify_key_bytes == ident.verify_key_bytes
     assert reloaded.master_secret == ident.master_secret
     assert reloaded.alias_salt == ident.alias_salt
-    assert reloaded.leaf == ident.leaf
+    assert reloaded.leaf_hex == ident.leaf_hex
 
 
 def test_consent_flow(tmp_path):
     assert identity.consent_is_current(tmp_path) is False
     with pytest.raises(ValueError):
-        identity.record_consent(tmp_path, alias_hash_hex="a"*32, phrase_entered="nope",
-                                client_version="0.2.0")
+        identity.record_consent(
+            tmp_path,
+            alias_hash_hex="a" * 64,
+            phrase_entered="nope",
+            client_version="0.2.0",
+        )
     rec = identity.record_consent(
         tmp_path,
-        alias_hash_hex="ab"*16,
+        alias_hash_hex="ab" * 32,
         phrase_entered=identity.CONSENT_PHRASE,
         client_version="0.2.0",
     )
@@ -45,7 +49,6 @@ def test_consent_flow(tmp_path):
 
 
 def test_disclosure_is_stable():
-    """Disclosure hash is a versioning anchor — changing the text invalidates all consents."""
     h1 = identity.disclosure_sha256()
     h2 = identity.disclosure_sha256()
     assert h1 == h2

@@ -34,7 +34,12 @@ def derive_nullifier(
     msg_counter: int,
     recipient_alias_hash: bytes,
 ) -> bytes:
-    """keccak256(sender_secret || msg_counter:u64-be || recipient_alias_hash) → 32 bytes."""
+    """keccak256(sender_secret || msg_counter:u64-be || recipient_alias_hash) → 32 bytes.
+
+    This is the byte-domain derivation. The on-wire form is `.hex()` of the
+    result (see `derive_nullifier_hex`). The nullifier is an opaque tag — the
+    contract only compares equality, so the derivation domain is our choice.
+    """
     if len(sender_secret_epoch) != 32:
         raise ValueError("sender_secret_epoch must be 32 bytes")
     if not 0 <= msg_counter < 2**64:
@@ -43,6 +48,18 @@ def derive_nullifier(
         raise ValueError("recipient_alias_hash must be 32 bytes")
     counter_be = msg_counter.to_bytes(8, "big", signed=False)
     return keccak256(sender_secret_epoch + counter_be + recipient_alias_hash)
+
+
+def derive_nullifier_hex(
+    sender_secret_epoch: bytes,
+    msg_counter: int,
+    recipient_alias_hash_hex: str,
+) -> str:
+    """Hex-native nullifier: 64-char lowercase hex string for on-chain submission."""
+    if len(recipient_alias_hash_hex) != 64:
+        raise ValueError("recipient_alias_hash_hex must be 64 hex chars")
+    alias_bytes = bytes.fromhex(recipient_alias_hash_hex)
+    return derive_nullifier(sender_secret_epoch, msg_counter, alias_bytes).hex()
 
 
 # ─── Persistence ──────────────────────────────────────────────────────────
