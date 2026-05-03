@@ -39,9 +39,15 @@ def _b58encode(b: bytes) -> str:
 
 
 def _octra_address_from_pubkey(pubkey: bytes) -> str:
+    """Octra canonical address = "oct" + base58(sha256(pubkey)).
+
+    Empirically validated against on-chain wallets (May 2026). The length
+    varies (~45-47 chars) depending on leading zeros in the sha256 digest;
+    do NOT pad or truncate to a fixed width — that produces invalid
+    addresses that the node rejects with "invalid address format".
+    """
     digest = hashlib.sha256(pubkey).digest()
-    encoded = _b58encode(digest)
-    return ("oct" + encoded).ljust(44, "1")[:44]
+    return "oct" + _b58encode(digest)
 
 
 class Wallet:

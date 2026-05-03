@@ -39,8 +39,8 @@ def derive_burner(master_secret: bytes, nullifier: bytes) -> BurnerWallet:
     """Deterministic burner for (master_secret, nullifier).
 
     The burner's seed is HKDF(master_secret, info=INFO_LABEL || nullifier).
-    Its address is derived via the project's Octra address convention:
-    oct + base58(sha256(pubkey)) padded to 44 chars (matches wallet.py).
+    Its address is derived via the canonical Octra address convention:
+    oct + base58(sha256(pubkey)), variable length ~45-48 chars (matches wallet.py).
     """
     if len(master_secret) != 32:
         raise ValueError("master_secret must be 32 bytes")

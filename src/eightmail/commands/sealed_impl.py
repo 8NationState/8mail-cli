@@ -34,7 +34,9 @@ from ._exit import (
 
 
 def _home() -> Path:
-    return Path.home() / ".8mail"
+    from ..config import default_config_path
+
+    return default_config_path().parent
 
 
 def _mirror_dir() -> Path:

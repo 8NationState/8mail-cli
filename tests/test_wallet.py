@@ -4,7 +4,9 @@ from eightmail.wallet import Wallet
 def test_generate_produces_valid_address():
     w = Wallet.generate()
     assert w.address.startswith("oct")
-    assert len(w.address) == 44
+    # Octra addresses = "oct" + base58(sha256(pubkey)). Length varies with
+    # leading digest zeros; ~45-48 chars empirically.
+    assert 44 <= len(w.address) <= 50
 
 
 def test_roundtrip_private_key(tmp_path):

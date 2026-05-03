@@ -33,7 +33,7 @@ def test_burner_determinism():
     assert b1.seed == b2.seed
     assert b1.address == b2.address
     assert b1.address.startswith("oct")
-    assert len(b1.address) == 44
+    assert 44 <= len(b1.address) <= 50
 
 
 def test_burner_per_message_unlinkability():

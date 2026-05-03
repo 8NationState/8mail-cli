@@ -45,7 +45,14 @@ class OctraRPC:
     ) -> None:
         self.url = url.rstrip("/")
         self.timeout = timeout
-        self.session = session or requests.Session()
+        if session is None:
+            session = requests.Session()
+            # Opt out of ambient proxy env vars (ALL_PROXY / HTTPS_PROXY).
+            # macOS with Tailscale / VPN often injects ALL_PROXY which causes
+            # the Octra RPC to 405; see octra-deploy-lessons §4b.
+            session.trust_env = False
+            session.proxies = {}
+        self.session = session
         self._id = 0
 
     # ── core JSON-RPC ────────────────────────────────────────────────
